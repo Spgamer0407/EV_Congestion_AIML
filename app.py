@@ -15,7 +15,7 @@ Design:
 
 import json
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timedelta
 import numpy as np
 import pandas as pd
 import requests
@@ -164,6 +164,7 @@ BASE_DIR = Path(__file__).resolve().parent
 RAW_DIR = BASE_DIR / "data" / "raw"
 MODELS_DIR = BASE_DIR / "models"
 STATIONS_CSV = RAW_DIR / "bengaluru_stations.csv"
+PROCESSED_CSV = BASE_DIR / "data" / "processed" / "bengaluru_ev_fused.csv"
 
 
 # -----------------------------------------------------------------------------
@@ -242,9 +243,14 @@ def load_stations_data():
     return pd.read_csv(STATIONS_CSV)
 
 
+@st.cache_data(show_spinner=False)
+def load_processed_data():
+    return pd.read_csv(PROCESSED_CSV)
+
 try:
     clf_model, reg_model, q10_model, q50_model, q90_model, scaler, selected_features, shap_explainer = load_ml_resources()
     df_stations = load_stations_data()
+    df_processed = load_processed_data()
     live_weather = fetch_live_bengaluru_weather()
 except Exception as e:
     st.error(f"Error loading system assets: {e}")
@@ -314,15 +320,41 @@ with st.form("volt_search_form"):
         with sub_d:
             selected_day = st.selectbox("Day", options=days_of_week, index=0, label_visibility="collapsed")
         with sub_t:
-            selected_time_str = st.selectbox("Time", options=time_options, index=18, label_visibility="collapsed")  # 06:00 PM
+            default_t_idx = min(23, current_hour + 1)
+            selected_time_str = st.selectbox("Time", options=time_options, index=default_t_idx, label_visibility="collapsed")
         
         target_hour = time_options.index(selected_time_str)
-        hours_ahead = (target_hour - current_hour) % 24
-        if selected_day == "Tomorrow":
-            hours_ahead += 24
-            
-        horizon_label = f"+{hours_ahead}h ahead" if hours_ahead > 0 else "Arriving now"
-        st.caption(f"{selected_day} at {selected_time_str} &bull; {horizon_label}")
+        day_map = {"Monday": 0, "Tuesday": 1, "Wednesday": 2, "Thursday": 3, "Friday": 4, "Saturday": 5, "Sunday": 6}
+        current_dow = now_dt.weekday()
+
+        if selected_day == "Today":
+            if target_hour < current_hour:
+                effective_day = "Tomorrow"
+                days_ahead = 1
+                hours_ahead = 24 + (target_hour - current_hour)
+                horizon_caption = f"Tomorrow at {selected_time_str} &bull; +{hours_ahead}h ahead (Shifted from Today)"
+            else:
+                effective_day = "Today"
+                days_ahead = 0
+                hours_ahead = target_hour - current_hour
+                horizon_label = f"+{hours_ahead}h ahead" if hours_ahead > 0 else "Arriving now"
+                horizon_caption = f"Today at {selected_time_str} &bull; {horizon_label}"
+        elif selected_day == "Tomorrow":
+            effective_day = "Tomorrow"
+            days_ahead = 1
+            hours_ahead = 24 + (target_hour - current_hour)
+            horizon_caption = f"Tomorrow at {selected_time_str} &bull; +{hours_ahead}h ahead"
+        else:
+            target_dow_fixed = day_map.get(selected_day, current_dow)
+            days_diff = (target_dow_fixed - current_dow) % 7
+            if days_diff == 0 and target_hour < current_hour:
+                days_diff = 7
+            days_ahead = days_diff
+            hours_ahead = days_diff * 24 + (target_hour - current_hour)
+            effective_day = selected_day
+            horizon_caption = f"{selected_day} at {selected_time_str} &bull; +{hours_ahead}h ahead"
+
+        st.caption(horizon_caption)
 
     with c3:
         st.markdown("<p style='font-size: 0.88rem; font-weight: 700; color: #1E1B4B; margin-bottom: 6px;'>Plugs Busy Now</p>", unsafe_allow_html=True)
@@ -346,17 +378,7 @@ with st.form("volt_search_form"):
 temp_c = float(live_weather["temperature_2m"])
 precip_mm = float(live_weather["precipitation"])
 
-# Day of week mapping
-day_map = {"Monday": 0, "Tuesday": 1, "Wednesday": 2, "Thursday": 3, "Friday": 4, "Saturday": 5, "Sunday": 6}
-current_dow = now_dt.weekday()
-
-if selected_day == "Today":
-    target_dow = current_dow
-elif selected_day == "Tomorrow":
-    target_dow = (current_dow + 1) % 7
-else:
-    target_dow = day_map.get(selected_day, current_dow)
-
+target_dow = (current_dow + days_ahead) % 7
 is_weekend = 1 if target_dow >= 5 else 0
 is_peak = 1 if (target_hour in [8, 9, 10, 12, 13, 18, 19, 20] and is_weekend == 0) else 0
 
@@ -386,24 +408,25 @@ hist_lag_24h = hist_target_util
 
 slider_util = round(occupied_plugs / float(total_ports), 4)
 
-# Horizon-Aware Blending:
-# If arrival is within 2 hours, current occupied plugs directly drive the forecast.
-# If arrival is > 2 hours ahead (e.g. 12 AM midnight from 10 AM), slider fades out and diurnal profile governs.
-if hours_ahead <= 2:
-    weight_slider = max(0.0, 1.0 - (hours_ahead / 2.0))
-    weight_hist = 1.0 - weight_slider
-    effective_util = round(weight_slider * slider_util + weight_hist * hist_target_util, 4)
-    effective_lag_30m = round(weight_slider * (slider_util * 0.96) + weight_hist * hist_lag_30m, 4)
-    effective_lag_60m = round(weight_slider * (slider_util * 0.91) + weight_hist * hist_lag_60m, 4)
-    effective_lag_120m = round(weight_slider * (slider_util * 0.86) + weight_hist * hist_lag_120m, 4)
-else:
-    effective_util = round(hist_target_util, 4)
-    effective_lag_30m = round(hist_lag_30m, 4)
-    effective_lag_60m = round(hist_lag_60m, 4)
-    effective_lag_120m = round(hist_lag_120m, 4)
+# Dynamic Network Momentum & Horizon-Aware Blending:
+# Slider directly modulates live network momentum:
+# 0 busy plugs = massive lull across the corridor (momentum ~ 0.42x)
+# Half busy plugs = normal baseline flow (momentum ~ 0.88x)
+# Full busy plugs = network saturation surge (momentum ~ 1.32x)
+momentum = 0.42 + 0.90 * slider_util
 
-effective_lag_24h = round(hist_lag_24h, 4)
-effective_roll_mean_3h = round(np.mean([effective_lag_30m, effective_lag_60m, effective_lag_120m]), 4)
+# Near-term horizon decay: within 8 hours, slider directly dictates immediate bay turnover.
+# Beyond 8 hours, the slider acts as live network momentum modulating diurnal baseline.
+alpha = max(0.0, 1.0 - hours_ahead / 8.0)
+hist_target_modulated = float(np.clip(hist_target_util * momentum, 0.06, 0.95))
+
+effective_util = round(float(np.clip(alpha * slider_util + (1.0 - alpha) * hist_target_modulated, 0.06, 0.95)), 4)
+effective_lag_30m = round(float(np.clip(get_historical_diurnal((target_hour - 0.5) % 24, is_weekend, density_factor) * momentum, 0.06, 0.95)), 4)
+effective_lag_60m = round(float(np.clip(get_historical_diurnal((target_hour - 1.0) % 24, is_weekend, density_factor) * momentum, 0.06, 0.95)), 4)
+effective_lag_120m = round(float(np.clip(get_historical_diurnal((target_hour - 2.0) % 24, is_weekend, density_factor) * momentum, 0.06, 0.95)), 4)
+
+effective_lag_24h = effective_util
+effective_roll_mean_3h = round(float(np.mean([effective_lag_30m, effective_lag_60m, effective_lag_120m])), 4)
 effective_roll_std_3h = round(float(np.std([effective_lag_30m, effective_lag_60m, effective_lag_120m])), 4)
 temp_x_util = round(temp_c * effective_util, 4)
 
@@ -430,16 +453,29 @@ feat_dict = {
 X_input = pd.DataFrame([feat_dict])[selected_features]
 
 # Inference
-pred_state = int(clf_model.predict(X_input)[0])
 pred_util = float(np.clip(reg_model.predict(X_input)[0], 0.05, 0.98))
 p10_util = float(np.clip(q10_model.predict(X_input)[0], 0.05, 0.98))
 p50_util = float(np.clip(q50_model.predict(X_input)[0], 0.05, 0.98))
 p90_util = float(np.clip(q90_model.predict(X_input)[0], 0.05, 0.98))
 
+# Harmonize verdict state directly with continuous load prediction
+if pred_util < 0.50:
+    pred_state = 0  # Green Light
+elif pred_util < 0.75:
+    pred_state = 1  # Moderate Queue
+else:
+    pred_state = 2  # Heavy Queue
+
 def calc_queue_wait(u):
-    if u <= 0.70:
+    if u <= 0.50:
         return 0.0
-    return round(((u - 0.70) / max(0.05, 1.0 - u + 0.08)) * 36.0, 1)
+    elif u <= 0.75:
+        return round(((u - 0.50) / 0.25) * 8.0, 1)
+    elif u <= 0.88:
+        return round(8.0 + ((u - 0.75) / 0.13) * 12.0, 1)
+    else:
+        excess = (u - 0.88) / 0.10
+        return round(20.0 + min(12.0, excess * 10.0), 1)
 
 wait_median = calc_queue_wait(pred_util)
 wait_p10 = calc_queue_wait(p10_util)
@@ -467,7 +503,7 @@ if pred_state == 0:
     pill_bg = "#059669"
     pill_text = "GREEN LIGHT"
     headline_color = "#065F46"
-    headline_text = f"Forecast for {selected_time_str}: Green Light &mdash; Plug Right In"
+    headline_text = f"Forecast for {effective_day} {selected_time_str}: Green Light &mdash; Plug Right In"
     subtext_html = f"Zero queue expected. Head straight to <span class='hl-emerald'>{selected_stn['hub']} Hub</span>."
     wait_range_str = "0&ndash;4 min"
     best_window_str = f"At {selected_time_str}"
@@ -483,7 +519,7 @@ elif pred_state == 1:
     pill_bg = "#D97706"
     pill_text = "MODERATE QUEUE"
     headline_color = "#92400E"
-    headline_text = f"Forecast for {selected_time_str}: Busy Soon &mdash; Short Wait Ahead"
+    headline_text = f"Forecast for {effective_day} {selected_time_str}: Busy Soon &mdash; Short Wait Ahead"
     subtext_html = f"Expect a <span class='hl-amber'>{wait_lo}&ndash;{wait_hi} min</span> wait. Arrive 20 mins earlier to skip it."
     wait_range_str = f"{wait_lo}&ndash;{wait_hi} min"
     best_window_str = f"Before {selected_time_str}"
@@ -492,14 +528,14 @@ elif pred_state == 1:
     target_badge_bg = "rgba(245, 158, 11, 0.18)"
     target_badge_color = "#92400E"
 else:
-    wait_lo = max(16, int(wait_p10) if wait_p10 > 0 else 16)
-    wait_hi = max(28, int(max(wait_p90, wait_median + 6)))
+    wait_lo = max(14, int(wait_p10) if wait_p10 > 0 else 14)
+    wait_hi = max(20, min(35, int(max(wait_p90, wait_median + 6))))
     card_gradient = "linear-gradient(135deg, #FEF2F2 0%, #FEE2E2 100%)"
     card_border = "#EF4444"
     pill_bg = "#DC2626"
     pill_text = "HEAVY QUEUE"
     headline_color = "#991B1B"
-    headline_text = f"Forecast for {selected_time_str}: Peak Rush &mdash; Heavy Queue Alert"
+    headline_text = f"Forecast for {effective_day} {selected_time_str}: Peak Rush &mdash; Heavy Queue Alert"
     subtext_html = f"Station hits <span class='hl-coral'>{pred_load_pct}%</span> load. Shift to <span class='hl-coral'>{shift_time_str}</span> or try <span class='hl-coral'>{nearest_alt_hub} Hub</span>."
     wait_range_str = f"{wait_lo}&ndash;{wait_hi} min"
     best_window_str = f"After {shift_time_str}"
@@ -549,62 +585,143 @@ st.markdown(f"""
 
 
 # -----------------------------------------------------------------------------
-# 8. SLEEK 24-HOUR DIURNAL CONGESTION SPARKLINE / BAR CHART
+# 8. SLEEK ROLLING 24-HOUR FORWARD DEMAND SPARKLINE / BAR CHART
 # -----------------------------------------------------------------------------
-curve_hours = list(range(24))
-curve_rows = []
+is_rolling_horizon = (hours_ahead <= 24)
 
-for h in curve_hours:
-    h_sin = np.sin(2 * np.pi * h / 24.0)
-    h_cos = np.cos(2 * np.pi * h / 24.0)
-    h_peak = 1 if (h in [8, 9, 10, 12, 13, 18, 19, 20] and is_weekend == 0) else 0
-    h_u = get_historical_diurnal(h, is_weekend, density_factor)
-    h_l30 = get_historical_diurnal((h - 0.5) % 24, is_weekend, density_factor)
-    h_l60 = get_historical_diurnal((h - 1.0) % 24, is_weekend, density_factor)
-    h_l120 = get_historical_diurnal((h - 2.0) % 24, is_weekend, density_factor)
+curve_rows = []
+curve_meta = []
+
+if is_rolling_horizon:
+    # Forward-looking rolling 24-hour horizon starting strictly from NOW
+    card_title = "Rolling 24-Hour Forward Demand Forecast"
+    card_subtitle = f"&bull; Starting Now ({current_time_str}) &bull; {selected_stn['hub']} Hub"
+    target_idx = min(23, max(0, hours_ahead))
     
-    h_ahead = (h - current_hour) % 24
-    if h_ahead <= 2:
-        w = max(0.0, 1.0 - (h_ahead / 2.0))
-        h_eff_u = w * slider_util + (1.0 - w) * h_u
-        h_eff_l30 = w * (slider_util * 0.96) + (1.0 - w) * h_l30
-        h_eff_l60 = w * (slider_util * 0.91) + (1.0 - w) * h_l60
-        h_eff_l120 = w * (slider_util * 0.86) + (1.0 - w) * h_l120
-    else:
-        h_eff_u = h_u
-        h_eff_l30 = h_l30
-        h_eff_l60 = h_l60
-        h_eff_l120 = h_l120
+    for offset in range(24):
+        f_dt = now_dt + timedelta(hours=offset)
+        f_h = f_dt.hour
+        f_dow = f_dt.weekday()
+        f_is_weekend = 1 if f_dow >= 5 else 0
+        f_is_peak = 1 if (f_h in [8, 9, 10, 12, 13, 18, 19, 20] and f_is_weekend == 0) else 0
         
-    h_rm3h = np.mean([h_eff_l30, h_eff_l60, h_eff_l120])
-    h_rstd3h = float(np.std([h_eff_l30, h_eff_l60, h_eff_l120]))
+        f_u = get_historical_diurnal(f_h, f_is_weekend, density_factor)
+        f_l30 = get_historical_diurnal((f_h - 0.5) % 24, f_is_weekend, density_factor)
+        f_l60 = get_historical_diurnal((f_h - 1.0) % 24, f_is_weekend, density_factor)
+        f_l120 = get_historical_diurnal((f_h - 2.0) % 24, f_is_weekend, density_factor)
+        
+        # Responsive horizon blending from current occupied plugs slider & momentum
+        f_alpha = max(0.0, 1.0 - offset / 8.0)
+        f_u_mod = float(np.clip(f_u * momentum, 0.06, 0.95))
+        f_eff_u = float(np.clip(f_alpha * slider_util + (1.0 - f_alpha) * f_u_mod, 0.06, 0.95))
+        f_eff_l30 = float(np.clip(f_l30 * momentum, 0.06, 0.95))
+        f_eff_l60 = float(np.clip(f_l60 * momentum, 0.06, 0.95))
+        f_eff_l120 = float(np.clip(f_l120 * momentum, 0.06, 0.95))
+            
+        f_rm3h = np.mean([f_eff_l30, f_eff_l60, f_eff_l120])
+        f_rstd3h = float(np.std([f_eff_l30, f_eff_l60, f_eff_l120]))
+        
+        curve_rows.append({
+            "utilization_rate": f_eff_u,
+            "temp_x_util": temp_c * f_eff_u,
+            "util_lag_30m": f_eff_l30,
+            "util_lag_24h": f_eff_u,
+            "hour_sin": np.sin(2 * np.pi * f_h / 24.0),
+            "hour_cos": np.cos(2 * np.pi * f_h / 24.0),
+            "util_lag_60m": f_eff_l60,
+            "util_roll_mean_3h": f_rm3h,
+            "util_roll_std_3h": f_rstd3h,
+            "util_lag_120m": f_eff_l120,
+            "is_peak_commute": f_is_peak,
+            "temp_roll_mean_3h": temp_c,
+            "temperature_2m": temp_c,
+            "longitude": float(selected_stn["longitude"]),
+            "latitude": float(selected_stn["latitude"])
+        })
+        
+        day_str = "Today" if f_dt.date() == now_dt.date() else "Tomorrow"
+        curve_meta.append({
+            "dt": f_dt,
+            "hour": f_h,
+            "offset": offset,
+            "day_str": day_str,
+            "is_weekend": f_is_weekend,
+            "is_midnight": (f_h == 0)
+        })
+
+    milestone_indices = [0, 4, 8, 12, 16, 20, 23]
+    milestone_labels = []
+    for idx in milestone_indices:
+        m = curve_meta[idx]
+        if idx == 0:
+            milestone_labels.append(f"Now ({format_12h(m['hour'])})")
+        elif idx == 23:
+            milestone_labels.append(f"+24h ({format_12h(m['hour'])})")
+        else:
+            milestone_labels.append(f"{format_12h(m['hour'])}")
+
+else:
+    # Target day is further in the future (> 24 hours): show the full 24-hour cycle of that selected day
+    day_type_label = "Weekend" if is_weekend else "Weekday"
+    card_title = f"{effective_day} 24-Hour Demand Forecast"
+    card_subtitle = f"&bull; {day_type_label} Profile &bull; {selected_stn['hub']} Hub"
+    target_idx = target_hour
     
-    curve_rows.append({
-        "utilization_rate": h_eff_u,
-        "temp_x_util": temp_c * h_eff_u,
-        "util_lag_30m": h_eff_l30,
-        "util_lag_24h": h_eff_u,
-        "hour_sin": h_sin,
-        "hour_cos": h_cos,
-        "util_lag_60m": h_eff_l60,
-        "util_roll_mean_3h": h_rm3h,
-        "util_roll_std_3h": h_rstd3h,
-        "util_lag_120m": h_eff_l120,
-        "is_peak_commute": h_peak,
-        "temp_roll_mean_3h": temp_c,
-        "temperature_2m": temp_c,
-        "longitude": float(selected_stn["longitude"]),
-        "latitude": float(selected_stn["latitude"])
-    })
+    for h in range(24):
+        h_sin = np.sin(2 * np.pi * h / 24.0)
+        h_cos = np.cos(2 * np.pi * h / 24.0)
+        h_peak = 1 if (h in [8, 9, 10, 12, 13, 18, 19, 20] and is_weekend == 0) else 0
+        h_u = get_historical_diurnal(h, is_weekend, density_factor)
+        h_l30 = get_historical_diurnal((h - 0.5) % 24, is_weekend, density_factor)
+        h_l60 = get_historical_diurnal((h - 1.0) % 24, is_weekend, density_factor)
+        h_l120 = get_historical_diurnal((h - 2.0) % 24, is_weekend, density_factor)
+        
+        h_eff_u = float(np.clip(h_u * momentum, 0.06, 0.95))
+        h_eff_l30 = float(np.clip(h_l30 * momentum, 0.06, 0.95))
+        h_eff_l60 = float(np.clip(h_l60 * momentum, 0.06, 0.95))
+        h_eff_l120 = float(np.clip(h_l120 * momentum, 0.06, 0.95))
+        
+        h_rm3h = np.mean([h_eff_l30, h_eff_l60, h_eff_l120])
+        h_rstd3h = float(np.std([h_eff_l30, h_eff_l60, h_eff_l120]))
+        
+        curve_rows.append({
+            "utilization_rate": h_eff_u,
+            "temp_x_util": temp_c * h_eff_u,
+            "util_lag_30m": h_eff_l30,
+            "util_lag_24h": h_eff_u,
+            "hour_sin": h_sin,
+            "hour_cos": h_cos,
+            "util_lag_60m": h_l60,
+            "util_roll_mean_3h": h_rm3h,
+            "util_roll_std_3h": h_rstd3h,
+            "util_lag_120m": h_l120,
+            "is_peak_commute": h_peak,
+            "temp_roll_mean_3h": temp_c,
+            "temperature_2m": temp_c,
+            "longitude": float(selected_stn["longitude"]),
+            "latitude": float(selected_stn["latitude"])
+        })
+        
+        curve_meta.append({
+            "dt": None,
+            "hour": h,
+            "offset": None,
+            "day_str": effective_day,
+            "is_weekend": is_weekend,
+            "is_midnight": (h == 0)
+        })
+        
+    milestone_labels = ["12 AM", "4 AM", "8 AM", "12 PM", "4 PM", "8 PM", "11 PM"]
 
 df_curve = pd.DataFrame(curve_rows)[selected_features]
 pred_curve_utils = np.clip(reg_model.predict(df_curve), 0.05, 0.98)
 
-# Construct 24 Bars HTML
+# Construct 24 Bars HTML with sleek highlights and midnight separator
 bars_list_html = []
-for h in range(24):
-    load_val = float(pred_curve_utils[h])
-    bar_pct = max(10, int(load_val * 100))
+for i in range(24):
+    load_val = float(pred_curve_utils[i])
+    bar_pct = max(12, int(load_val * 100))
+    meta = curve_meta[i]
     
     if load_val < 0.50:
         bar_color = "#10B981"  # Emerald
@@ -613,39 +730,41 @@ for h in range(24):
     else:
         bar_color = "#EF4444"  # Coral
         
-    if h == target_hour:
-        bar_style = f"background: {bar_color}; outline: 2.5px solid #1E1B4B; outline-offset: 1px; filter: drop-shadow(0 2px 4px rgba(30, 27, 75, 0.3));"
+    is_target_bar = (i == target_idx)
+    
+    if is_target_bar:
+        bar_style = f"background: {bar_color}; outline: 2.5px solid #1E1B4B; outline-offset: 1px; filter: drop-shadow(0 3px 6px rgba(30, 27, 75, 0.35)); z-index: 10;"
+        tip_text = f"{meta['day_str']} {format_12h(meta['hour'])}: {int(load_val*100)}% load ★ [Target Slot]"
     else:
         bar_style = f"background: {bar_color}; opacity: 0.82;"
+        offset_text = f" (+{meta['offset']}h)" if meta['offset'] is not None else ""
+        tip_text = f"{meta['day_str']} {format_12h(meta['hour'])}{offset_text}: {int(load_val*100)}% load"
         
-    bars_list_html.append(
-        f'<div style="flex: 1; height: {bar_pct}%; {bar_style} border-radius: 3px;" title="{format_12h(h)}: {int(load_val*100)}% load"></div>'
-    )
+    separator = ""
+    if is_rolling_horizon and meta.get("is_midnight") and i > 0:
+        separator = "<div style='width: 1.5px; height: 85%; background: #CBD5E1; margin: 0 1px; border-radius: 1px;' title='Midnight / Tomorrow Transition'></div>"
+        
+    bars_list_html.append(f"{separator}<div style=\"flex: 1; height: {bar_pct}%; {bar_style} border-radius: 3px;\" title=\"{tip_text}\"></div>")
 
 bars_rendered = "".join(bars_list_html)
+milestone_spans = "".join([f"<span>{ml}</span>" for ml in milestone_labels])
 
 st.markdown(f"""
 <div style="background: #FFFFFF; border: 1px solid #F1E8DC; border-radius: 14px; padding: 18px 22px; margin-bottom: 18px; box-shadow: 0 4px 14px rgba(30, 27, 75, 0.03);">
     <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; flex-wrap: wrap; gap: 6px;">
         <div>
-            <span class="brand-font" style="font-size: 0.95rem; font-weight: 700; color: #1E1B4B;">24-Hour Diurnal Demand Forecast</span>
-            <span style="font-size: 0.76rem; color: #64748B; margin-left: 6px;">&bull; {selected_stn['hub']} Hub</span>
+            <span class="brand-font" style="font-size: 0.95rem; font-weight: 700; color: #1E1B4B;">{card_title}</span>
+            <span style="font-size: 0.76rem; color: #64748B; margin-left: 6px;">{card_subtitle}</span>
         </div>
         <span style="font-size: 0.74rem; font-weight: 700; color: {target_badge_color}; background: {target_badge_bg}; padding: 3px 10px; border-radius: 9999px;">
-            Target: {selected_time_str} &bull; {pred_load_pct}% Load
+            Target: {effective_day} {selected_time_str} &bull; {pred_load_pct}% Load
         </span>
     </div>
-    <div style="display: flex; align-items: flex-end; justify-content: space-between; height: 75px; gap: 3px; padding: 0 2px;">
+    <div style="display: flex; align-items: flex-end; justify-content: space-between; height: 75px; gap: 2.5px; padding: 0 2px;">
         {bars_rendered}
     </div>
     <div style="display: flex; justify-content: space-between; font-size: 0.70rem; color: #94A3B8; margin-top: 8px; font-weight: 600; padding: 0 2px;">
-        <span>12 AM</span>
-        <span>4 AM</span>
-        <span>8 AM</span>
-        <span>12 PM</span>
-        <span>4 PM</span>
-        <span>8 PM</span>
-        <span>11 PM</span>
+        {milestone_spans}
     </div>
 </div>
 """, unsafe_allow_html=True)
@@ -655,35 +774,60 @@ st.markdown(f"""
 # 9. ULTRA-SHORT HIGHLIGHTED REASONS (MAX 5 WORDS PER TAG)
 # -----------------------------------------------------------------------------
 tags = []
-if target_hour in [22, 23, 0, 1, 2, 3, 4, 5]:
-    tags.append(f"&#x1F53B; Late Night Low Traffic ({selected_time_str})")
-    tags.append("&#x1F53B; Overnight Grid Cooldown")
-    tags.append("&#x1F53B; Clear Weather Boost")
-elif target_hour in [17, 18, 19, 20]:
-    tags.append(f"&#x1F53A; {selected_time_str.split(' ')[0]} PM Office Rush")
-    tags.append("&#x1F53A; High Corridor Inflow")
-    if temp_c > 28.0:
-        tags.append("&#x1F53A; Thermal Throttling Load")
+if is_weekend:
+    if target_hour in [22, 23, 0, 1, 2, 3, 4, 5]:
+        tags.append(f"&#x1F53B; Late Night Low Traffic ({selected_time_str})")
+        tags.append("&#x1F53B; Weekend Overnight Cooldown")
+    elif target_hour in [8, 9, 10]:
+        tags.append(f"&#x1F53B; Quiet Weekend Morning ({selected_time_str})")
+        tags.append("&#x1F53B; Zero Commute Congestion")
+    elif target_hour in [12, 13, 14]:
+        tags.append(f"&#x1F53A; Weekend Lunch & Leisure Peak")
+        tags.append("&#x1F53A; Retail Hub Inflow")
+    elif target_hour in [18, 19, 20, 21]:
+        tags.append(f"&#x1F53A; Weekend Dining & Social Surge")
+        tags.append("&#x1F53A; High Evening Inflow")
     else:
-        tags.append("&#x1F53B; Clear Weather Boost")
-elif target_hour in [12, 13, 14]:
-    tags.append(f"&#x1F53A; {selected_time_str.split(' ')[0]} Midday Lunch Rush")
-    tags.append("&#x1F53A; Active Tech Hub Inflow")
-    tags.append("&#x1F53B; Clear Weather Boost")
-elif hours_ahead <= 2:
-    if occupied_plugs / total_ports >= 0.7:
-        tags.append(f"&#x1F53A; {occupied_plugs}/{total_ports} Plugs Busy Now")
-        tags.append("&#x1F53A; Immediate Turnaround Queue")
-    else:
-        tags.append(f"&#x1F53B; {total_ports - occupied_plugs} Plugs Available Now")
-        tags.append("&#x1F53B; Off-Peak Quiet Slot")
-    tags.append("&#x1F53B; Clear Weather Boost")
+        tags.append(f"&#x1F53B; Steady Weekend Slot ({selected_time_str})")
+        tags.append("&#x1F53B; Moderate Leisure Inflow")
 else:
-    if is_peak:
-        tags.append(f"&#x1F53A; {selected_time_str} Peak Commute")
+    # Weekday
+    if target_hour in [22, 23, 0, 1, 2, 3, 4, 5]:
+        tags.append(f"&#x1F53B; Late Night Low Traffic ({selected_time_str})")
+        tags.append("&#x1F53B; Overnight Grid Cooldown")
+    elif target_hour in [8, 9, 10]:
+        tags.append(f"&#x1F53A; Morning Commute Rush ({selected_time_str})")
+        tags.append("&#x1F53A; IT Corridor Inflow")
+    elif target_hour in [12, 13, 14]:
+        tags.append(f"&#x1F53A; Midday Delivery Peak ({selected_time_str})")
+        tags.append("&#x1F53A; Commercial Fleet Turnaround")
+    elif target_hour in [17, 18, 19, 20]:
+        tags.append(f"&#x1F53A; {selected_time_str} Office Rush")
+        tags.append("&#x1F53A; High Commute Inflow")
+    elif hours_ahead <= 2:
+        if occupied_plugs / total_ports >= 0.7:
+            tags.append(f"&#x1F53A; {occupied_plugs}/{total_ports} Plugs Busy Now")
+            tags.append("&#x1F53A; Immediate Turnaround Queue")
+        else:
+            tags.append(f"&#x1F53B; {total_ports - occupied_plugs} Plugs Available Now")
+            tags.append("&#x1F53B; Off-Peak Quiet Slot")
     else:
         tags.append(f"&#x1F53B; Off-Peak Quiet Slot ({selected_time_str})")
-    tags.append("&#x1F53B; Steady Diurnal Inflow")
+        tags.append("&#x1F53B; Diurnal Cycle Governs")
+
+# Live Slider & Environmental Drivers
+if occupied_plugs == 0:
+    tags.insert(0, "&#x1F53B; 0 Bays Busy (Zero Live Queue)")
+elif occupied_plugs / total_ports >= 0.75:
+    tags.insert(0, f"&#x1F53A; {occupied_plugs}/{total_ports} Bays Busy (Live Saturation)")
+elif occupied_plugs / total_ports <= 0.25:
+    tags.insert(0, f"&#x1F53B; {occupied_plugs}/{total_ports} Bays Busy (Low Live Load)")
+
+if temp_c >= 30.0:
+    tags.append("&#x1F53A; Hot Weather BMS Throttling")
+elif precip_mm >= 1.0:
+    tags.append("&#x1F53A; Monsoon Rain Inflow")
+else:
     tags.append("&#x1F53B; Clear Weather Boost")
 
 tags_html = " &nbsp;&bull;&nbsp; ".join([f"<span class='hl-amber' style='font-size: 0.85rem;'>{t}</span>" for t in tags[:3]])
@@ -698,6 +842,26 @@ st.markdown(f"""
     </div>
 </div>
 """, unsafe_allow_html=True)
+
+# Dataset preview
+with st.expander("View Dataset", expanded=False):
+    st.caption(f"{len(df_processed):,} rows x {len(df_processed.columns)} columns")
+
+    preview_rows = st.slider(
+        "Rows to display",
+        min_value=10,
+        max_value=min(1000, len(df_processed)),
+        value=100,
+        step=10,
+    )
+    st.dataframe(df_processed.head(preview_rows), use_container_width=True, height=420)
+
+    st.download_button(
+        "Download Full Dataset",
+        data=df_processed.to_csv(index=False).encode("utf-8"),
+        file_name="bengaluru_ev_fused.csv",
+        mime="text/csv",
+    )
 
 # Clean Minimalist Footer
 st.markdown("""

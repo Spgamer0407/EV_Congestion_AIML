@@ -22,3 +22,11 @@ ehthumbs.db
 
 # Streamlit secrets (if any)
 .streamlit/secrets.toml
+
+# Reports and Research Paper artifacts (excluded from GitHub push)
+paper/
+report/
+report_latex/
+VoltPulse_IEEE_Paper.zip
+VoltPulse_Report_Overleaf.zip
+VoltPulse_Report_Word.zip
